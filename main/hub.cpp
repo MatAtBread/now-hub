@@ -361,7 +361,7 @@ static void mqtt_event_handler(void *args, esp_event_base_t base,
                 dev->sentMerged = true;
                 // ESP_LOGV(TAG, "Sent merged message to %.*s", event->topic_len, event->topic);
             }
-          } 
+          }
         }
       }
       free(topic);
@@ -977,6 +977,7 @@ extern "C" void app_main(void) {
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
 
   // Start WiFi
+  ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
   ESP_ERROR_CHECK(esp_wifi_start());
 
   ESP_LOGI(TAG, "Connecting to WiFi %s", wifi_config.sta.ssid);
