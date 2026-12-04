@@ -913,6 +913,7 @@ extern "C" void app_main(void) {
 
   nvs_handle_t nvs_handle = -1;
   char mqtt_uri[64] = {0};
+  bool sta_failed = false;  // Credentials exist but the AP couldn't be reached
   if (nvs_open("storage", NVS_READWRITE, &nvs_handle) != ESP_OK
     || ((len = sizeof(wifi_config.sta.ssid)), (nvs_get_str(nvs_handle, "ssid", (char *)wifi_config.sta.ssid, &len) != ESP_OK))
     || ((len = sizeof(wifi_config.sta.password)), (nvs_get_str(nvs_handle, "wifipwd", (char *)wifi_config.sta.password, &len) != ESP_OK))
@@ -927,7 +928,8 @@ extern "C" void app_main(void) {
     wifi_config.sta.password[sizeof(wifi_config.sta.password) - 1] = 0;
 
     auto portal = new ConfigPortal(wifi_config.sta, mqtt_uri);
-    start_captive_portal(portal, "FreeHouse-HUB");
+    // If the configured AP was just unreachable, watch for it and restart when it returns
+    start_captive_portal(portal, "FreeHouse-HUB", sta_failed ? (const char *)wifi_config.sta.ssid : nullptr);
 
     while (true) {
       vTaskDelay(1000 / portTICK_PERIOD_MS);
@@ -959,8 +961,9 @@ extern "C" void app_main(void) {
   wifi_event_group = xEventGroupCreate();
 
   // Register event handler
-  ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL, NULL));
-  ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, NULL, NULL));
+  esp_event_handler_instance_t wifi_handler_inst, ip_handler_inst;
+  ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL, &wifi_handler_inst));
+  ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, NULL, &ip_handler_inst));
 
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -981,10 +984,18 @@ extern "C" void app_main(void) {
   ESP_ERROR_CHECK(esp_wifi_start());
 
   ESP_LOGI(TAG, "Connecting to WiFi %s", wifi_config.sta.ssid);
-  if (xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, 30000 / portTICK_PERIOD_MS) & WIFI_CONNECTED_BIT) {
+  // Allow 5 minutes: after a power cut the router may take a while to come back
+  if (xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(5 * 60 * 1000)) & WIFI_CONNECTED_BIT) {
     ESP_LOGI(TAG, "Connected to WiFi %s", wifi_config.sta.ssid);
   } else {
     ESP_LOGE(TAG, "Failed to connect to WiFi %s", wifi_config.sta.ssid);
+    // Tear down STA before starting the soft-AP. Unregister our handler first: the
+    // portal's scans briefly enable STA, and STA_START would trigger connects.
+    esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_handler_inst);
+    esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_handler_inst);
+    esp_wifi_stop();
+    esp_wifi_deinit();
+    sta_failed = true;
     goto no_net_start_captive_portal;
   }
 
