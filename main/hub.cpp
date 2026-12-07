@@ -40,7 +40,10 @@ static const char JOIN_DELIM[] = "\x1D";  // TODO: Remove the colon once all dev
 /*
 ESP-NOW messages are strings:
     JOINname\x1Dtopic\x1Dinfo Pair the source MAC with the specified NAME, supporting the specified fields in JSON. Everything after the "JOIN" is encyrpted against the network passphrase to prevent random devices joining the hub. This is broadcast from the end device and processed by the hub. The :INFO is optional an informational, like a User Agent
-    PACK                      Sent in response to a JOIN message, confirms the pairing allowing the client to pair with the hub
+    PACK<v><ch><rssi><0>      Sent in response to a JOIN message, confirms the pairing allowing the client to pair with the hub. 8 bytes:
+                              v=PACK_VERSION, ch=the hub's home channel, rssi=int8 RSSI of the JOIN as heard by the hub. Devices that
+                              predate v1 only check the first 4 bytes.
+    NACK                      Unpair. Sent by the hub to a device it no longer wants (or doesn't know), and by a device to hubs it didn't choose
     {json}                    Sent from MQTT broker to end-device and from end-device to MQTT broker. Validation is done by the end-device and/or the broker. This hub doesn't validate the date
 
 
@@ -62,7 +65,8 @@ typedef struct {
   std::string pending;  // Accumulated JSON for any messages that failed to arrive at the destination device, to be sent on the next connection
   uint32_t lastSeen;    // Timestamp (esp_log time) we last saw data from this device.
   uint32_t ttl;         // Time we should consider this device absent. See DEVICE_TIMEOUT and JOIN_TIMEOUT
-  bool unpair;          // Set to indicate we should be unpaired with this device. When true, we send a NACK in response to any msgs from the device causing it to try to re-pair. We also set the TTL in case the device is just dead.
+  bool unpair;          // Set to indicate we should be unpaired with this device. When true, we send a NACK in response to any unicast msgs from the device causing it to try to re-pair.
+                        // The entry is kept (as a tombstone) until the NACK is acknowledged (see espnow_send_cb), the device starts a scan (broadcast JOIN), or the TTL expires in case the device is just dead.
 } device_t;
 
 typedef device_t device_table_t[ESP_NOW_MAX_TOTAL_PEER_NUM];
@@ -300,6 +304,11 @@ static bool mergeAndSendPending(device_t *device, const char *str) {
     device->pending = str;
   }
 
+  if (device->unpair) {
+    // Only the NACK should be sent to a device being unpaired: espnow_send_cb treats a successful send to it as the NACK being delivered
+    return true;
+  }
+
   ESP_LOGD(TAG, "Send " MACSTR " pending (merge)", MAC2STR(device->mac));
   esp_now_send(device->mac, (const uint8_t *)device->pending.c_str(), device->pending.length() + 1);
   return true;
@@ -378,10 +387,17 @@ static void mqtt_event_handler(void *args, esp_event_base_t base,
 }
 
 static uint32_t JOIN[] = {*((const uint32_t *)"JOIN"), 0};
-static uint32_t PACK[] = {*((const uint32_t *)"PACK"), 0};
 static uint32_t NACK[] = {*((const uint32_t *)"NACK"), 0};
+#define PACK_VERSION 1
 
-/* Should only be called from within espnow_recv_cb() since we know the device is online and so there's a good chance it'll be received */
+static bool isBroadcast(const uint8_t *mac) {
+  static const MACAddr broadcast = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  return memcmp(mac, broadcast, sizeof(MACAddr)) == 0;
+}
+
+/* Should only be called from within espnow_recv_cb() since we know the device is online and so there's a good chance it'll be received.
+   The peer is NOT deleted here: we're in the WiFi task, so the frame isn't transmitted until we return, and deleting the peer
+   first can drop it. espnow_send_cb deletes the peer (unknown device) or the device (tombstone) once the send has completed. */
 static void sendNACK(const uint8_t *mac_addr) {
   if (!esp_now_is_peer_exist(mac_addr)) {
     esp_now_peer_info_t peer;
@@ -392,9 +408,16 @@ static void sendNACK(const uint8_t *mac_addr) {
     esp_now_add_peer(&peer);
   }
   ESP_LOGI(TAG, "Send " MACSTR " NACK", MAC2STR(mac_addr));
-  // vTaskDelay(50 / portTICK_PERIOD_MS); // We need to delay otherwise we delete the peer too quickly. [upd: just let it fail]
   esp_now_send(mac_addr, (uint8_t *)NACK, sizeof(NACK));
-  esp_now_del_peer(mac_addr);
+}
+
+/* NACK a device marked for unpairing. The entry is kept until the NACK is acknowledged (espnow_send_cb), so if it's lost
+   the device is NACKed again next time it contacts us, rather than being re-paired as if nothing had happened. */
+static void nackDevice(device_t *dev) {
+  sendNACK(dev->mac);
+  // The device is alive: keep the tombstone long enough for it to contact us again if this NACK is lost
+  const uint32_t keep = esp_log_timestamp() + JOIN_TIMEOUT;
+  if (dev->ttl < keep) dev->ttl = keep;
 }
 
 static void removeDevice(device_t *dev) {
@@ -423,7 +446,26 @@ static void espnow_send_cb(const esp_now_send_info_t *tx_info, esp_now_send_stat
   Locked device(devices);
   const auto dev = findDeviceMac(device, tx_info->des_addr);
 
-  if (status != ESP_OK) {
+  if (dev == NULL) {
+    // A NACK to a device we don't know. Now the send has completed, we no longer need the peer
+    if (esp_now_is_peer_exist(tx_info->des_addr)) {
+      esp_now_del_peer(tx_info->des_addr);
+    }
+    return;
+  }
+
+  if (dev->unpair) {
+    // Nothing but NACKs are sent to a device being unpaired (see mergeAndSendPending)
+    if (status == ESP_NOW_SEND_SUCCESS) {
+      ESP_LOGI(TAG, "NACK delivered to %s " MACSTR ", removing", dev->name, MAC2STR(dev->mac));
+      removeDevice(dev);
+    } else {
+      ESP_LOGI(TAG, "NACK to %s " MACSTR " not acknowledged, will NACK again on next contact", dev->name, MAC2STR(dev->mac));
+    }
+    return;
+  }
+
+  if (status != ESP_NOW_SEND_SUCCESS) {
     // debug, as it will be sent when the device connects with a PACK from the .pending member
     ESP_LOGD(TAG, "Send to " MACSTR " (device %s) failed", MAC2STR(tx_info->des_addr), dev ? dev->name : "?");
   } else {
@@ -451,9 +493,16 @@ static device_t *doPairing(device_t *dev, const esp_now_recv_info_t *esp_now_inf
 
   if (dev != NULL) {
     if (dev->unpair) {
-      sendNACK(dev->mac);
-      removeDevice(dev);
-      return dev;
+      if (!isBroadcast(esp_now_info->des_addr)) {
+        // A paired device saying hello: tell it to unpair
+        nackDevice(dev);
+        return dev;
+      }
+      // A broadcast JOIN means the device is scanning, so it has already let go of us (the NACK arrived even if we missed
+      // its ack, or it disconnected for some other reason). Drop the tombstone and take part in the scan like any other hub:
+      // re-pairing with us is legitimate if we are still the best choice.
+      ESP_LOGI(TAG, "%s " MACSTR " is scanning, dropping unpair", dev->name, MAC2STR(dev->mac));
+      removeDevice(dev);  // Leaves this slot free, so we carry on and pair into it
     }
     dev->peerRssi = esp_now_info->rx_ctrl->rssi;
     dev->lastSeen = esp_log_timestamp();
@@ -485,8 +534,15 @@ static device_t *doPairing(device_t *dev, const esp_now_recv_info_t *esp_now_inf
       esp_now_add_peer(&peer);
     }
 
-    ESP_LOGD(TAG, "Send " MACSTR " PACK", MAC2STR(esp_now_info->src_addr));
-    esp_now_send(esp_now_info->src_addr, (const uint8_t *)PACK, sizeof(PACK));
+    // Tell the device our home channel (it may hear this PACK on an adjacent channel) and how well we heard its JOIN,
+    // so it can choose a hub on the weaker of the two directions
+    uint8_t homeChannel = 0;
+    wifi_second_chan_t second;
+    if (esp_wifi_get_channel(&homeChannel, &second) != ESP_OK) homeChannel = 0;
+    const uint8_t pack[8] = {'P', 'A', 'C', 'K', PACK_VERSION, homeChannel, (uint8_t)(int8_t)esp_now_info->rx_ctrl->rssi, 0};
+
+    ESP_LOGD(TAG, "Send " MACSTR " PACK ch %u rssi %d", MAC2STR(esp_now_info->src_addr), homeChannel, esp_now_info->rx_ctrl->rssi);
+    esp_now_send(esp_now_info->src_addr, pack, sizeof(pack));
     hubStatusChanged = true;
   } else {
     ESP_LOGE(TAG, "No device space for pairing %s " MACSTR, data, MAC2STR(esp_now_info->src_addr));
@@ -525,7 +581,8 @@ static void espnow_recv_cb(const esp_now_recv_info_t *esp_now_info, const uint8_
     if (dev != NULL) {
       dev->peerRssi = esp_now_info->rx_ctrl->rssi;
       dev->lastSeen = esp_log_timestamp();
-      dev->ttl = dev->lastSeen + DEVICE_TIMEOUT;
+      if (!dev->unpair)  // A tombstone's TTL is managed by nackDevice()
+        dev->ttl = dev->lastSeen + DEVICE_TIMEOUT;
 
       std::string topic = MQTT_TOPIC;
       topic += "/";
@@ -551,8 +608,7 @@ static void espnow_recv_cb(const esp_now_recv_info_t *esp_now_info, const uint8_
         ESP_LOGW(TAG, "Failed to parse JSON: %*.s", len, data);
       }
       if (dev->unpair) {
-        sendNACK(dev->mac);
-        removeDevice(dev);
+        nackDevice(dev);
         return;
       }
     } else {
@@ -564,7 +620,7 @@ static void espnow_recv_cb(const esp_now_recv_info_t *esp_now_info, const uint8_
     sendNACK(esp_now_info->src_addr);
   }
 
-  if (dev != NULL) {
+  if (dev != NULL && !dev->unpair) {
     if (dev->pending.length()) {
       ESP_LOGD(TAG, "Send " MACSTR " pending (recv)", MAC2STR(esp_now_info->src_addr));
       esp_now_send(dev->mac, (const uint8_t *)dev->pending.c_str(), dev->pending.length() + 1);
@@ -675,7 +731,8 @@ class ConfigPortal : public HttpGetHandler {
       auto dev = findDeviceMac(device, mac);
       if (dev != NULL) {
         dev->unpair = true;
-        dev->ttl = esp_log_timestamp() + JOIN_TIMEOUT;
+        // Long enough for the device to wake and be NACKed even with a long sleep_time
+        dev->ttl = esp_log_timestamp() + DEVICE_TIMEOUT;
         redirectHome(req);
         return ESP_OK;
       }
